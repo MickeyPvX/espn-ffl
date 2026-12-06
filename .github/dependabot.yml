@@ -1,6 +1,6 @@
 # Weekly update PRs for Cargo dependencies and pinned GitHub Actions.
-# Security fixes are raised immediately regardless of schedule (enable Dependabot security
-# updates in the repository settings); the daily cargo-deny run also flags new advisories.
+# Security fixes are raised immediately regardless of schedule (Dependabot security
+# updates are enabled in the repository settings); the daily cargo-deny run also flags new advisories.
 version: 2
 updates:
   - package-ecosystem: cargo
