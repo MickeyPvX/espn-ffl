@@ -11,6 +11,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned: an unpinned install runs whatever was published minutes ago.
+  CARGO_ABOUT_VERSION: 0.9.3
 
 jobs:
   # Gate: re-run CI and the dependency policy on the tagged commit. Nothing is created or
@@ -81,7 +83,9 @@ jobs:
             Download the appropriate binary for your platform below, or build from source:
             \`\`\`bash
             cargo install --locked --git https://github.com/${context.repo.owner}/${context.repo.repo} --tag ${context.ref.replace('refs/tags/', '')}
-            \`\`\``,
+            \`\`\`
+
+            espn-ffl is MIT licensed. The binaries include third-party crates whose licenses are listed in \`THIRD_PARTY_LICENSES.html\` below.`,
               draft: false,
               prerelease: false
             });
@@ -156,4 +160,51 @@ jobs:
               release_id: ${{ needs.create-release.outputs.release_id }},
               name: '${{ matrix.name }}',
               data: fs.readFileSync('${{ matrix.name }}')
+            });
+
+  # The binaries statically link every dependency, and their licenses require the notices to
+  # travel with them, so attach the license texts (per about.toml) to the release.
+  third-party-licenses:
+    needs: create-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: stable
+
+      - name: Cache cargo-about binary
+        id: cache-about
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-about
+          key: cargo-about-${{ runner.os }}-${{ env.CARGO_ABOUT_VERSION }}
+
+      - name: Install cargo-about
+        if: steps.cache-about.outputs.cache-hit != 'true'
+        run: cargo install --locked --features cli "cargo-about@${CARGO_ABOUT_VERSION}"
+
+      - name: Generate license notices
+        run: cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html
+
+      - name: Upload license notices
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+
+            await github.rest.repos.uploadReleaseAsset({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: ${{ needs.create-release.outputs.release_id }},
+              name: 'THIRD_PARTY_LICENSES.html',
+              data: fs.readFileSync('THIRD_PARTY_LICENSES.html')
             });
