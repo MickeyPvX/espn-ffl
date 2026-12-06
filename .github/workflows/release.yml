@@ -83,9 +83,7 @@ jobs:
             Download the appropriate binary for your platform below, or build from source:
             \`\`\`bash
             cargo install --locked --git https://github.com/${context.repo.owner}/${context.repo.repo} --tag ${context.ref.replace('refs/tags/', '')}
-            \`\`\`
-
-            espn-ffl is MIT licensed. The binaries include third-party crates whose licenses are listed in \`THIRD_PARTY_LICENSES.html\` below.`,
+            \`\`\``,
               draft: false,
               prerelease: false
             });
