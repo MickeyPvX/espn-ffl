@@ -80,7 +80,7 @@ jobs:
 
             Download the appropriate binary for your platform below, or build from source:
             \`\`\`bash
-            cargo install --git https://github.com/${context.repo.owner}/${context.repo.repo} --tag ${context.ref.replace('refs/tags/', '')}
+            cargo install --locked --git https://github.com/${context.repo.owner}/${context.repo.repo} --tag ${context.ref.replace('refs/tags/', '')}
             \`\`\``,
               draft: false,
               prerelease: false
