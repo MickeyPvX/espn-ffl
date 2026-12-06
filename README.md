@@ -247,4 +247,4 @@ cargo clippy
 
 ## License
 
-MIT License - see LICENSE file for details.
+MIT License - see [LICENSE](LICENSE) for details. Release binaries also ship `THIRD_PARTY_LICENSES.html`, the license notices for the crates compiled into them.

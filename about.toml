@@ -1,0 +1,32 @@
+# cargo-about config: generates the third-party license notices attached to each release,
+# since the release binaries statically link every dependency.
+#   cargo about generate --locked --fail about.hbs -o THIRD_PARTY_LICENSES.html
+# Keep `accepted` in step with [licenses].allow in deny.toml, which enforces the policy.
+
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+# Only the platforms we ship binaries for (release.yml), so platform-specific
+# dependencies are listed exactly when they are linked into some release binary.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+# Dev-dependencies are only used by tests and never ship in a binary.
+ignore-dev-dependencies = true
