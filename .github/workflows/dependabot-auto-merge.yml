@@ -1,0 +1,36 @@
+name: Dependabot auto-merge
+
+# Queues Dependabot *security* updates for auto-merge. The main-branch ruleset still
+# requires every status check to pass before GitHub merges. Weekly version-update PRs
+# are left for manual review.
+on: pull_request
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge
+    # Both checks: the PR is Dependabot's and so is this push (a human pushing to its
+    # branch would make the run theirs).
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        # Also verifies the commit is Dependabot's own signed commit.
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      # Groups defined with `applies-to: security-updates` in dependabot.yml.
+      # Major bumps still wait for a human, security fix or not.
+      - name: Enable auto-merge for security updates
+        if: >-
+          (steps.meta.outputs.dependency-group == 'cargo-security' ||
+           steps.meta.outputs.dependency-group == 'actions-security') &&
+          steps.meta.outputs.update-type != 'version-update:semver-major'
+        run: gh pr merge --auto --squash "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ github.token }}

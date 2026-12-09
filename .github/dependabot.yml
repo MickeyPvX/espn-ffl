@@ -14,6 +14,11 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
+      # Security updates get their own group so the auto-merge workflow can tell them
+      # apart without an alert-lookup token. Only this group is auto-merged.
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
     open-pull-requests-limit: 10
 
   - package-ecosystem: github-actions
@@ -24,4 +29,7 @@ updates:
       default-days: 7
     groups:
       actions:
+        patterns: ["*"]
+      actions-security:
+        applies-to: security-updates
         patterns: ["*"]
