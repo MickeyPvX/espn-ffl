@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "espn-ffl"
-version = "2.5.2"
+version = "2.5.3"
 dependencies = [
  "base64",
  "clap",
