@@ -272,11 +272,14 @@ pub enum Commands {
     /// Waiver claims to submit this week, in priority order.
     ///
     /// Each claim is the add/drop that most raises your chance of winning this week's
-    /// matchup (assuming the claims above it went through), with a backup in case its free
+    /// matchup, counting what it keeps from your opponent as well as what it adds to your
+    /// lineup (assuming the claims above it went through), with a backup in case its free
     /// agent is taken first. The backup drops the same player, so ESPN cancels it if the claim
     /// succeeds. Swaps that would cost projected starting-lineup points over the rest of the
-    /// season are never suggested, nor are drops of injured or on-bye players, or adds of
-    /// injured free agents (questionable included).
+    /// season are never suggested. Your whole roster outside the IR slot can be dropped:
+    /// players out this week are judged on the weeks after it, and players on bye are only
+    /// dropped for a big rest-of-season gain. Injured (questionable included) and on-bye free
+    /// agents are never suggested as adds.
     Waivers {
         /// League ID (or set `ESPN_FFL_LEAGUE_ID` env var).
         #[clap(long, short)]
@@ -290,8 +293,8 @@ pub enum Commands {
         #[clap(long, short)]
         week: Week,
 
-        /// Last week counted when checking a swap's season impact. Defaults to the end of
-        /// the regular season.
+        /// Last week counted when checking a swap's season impact. Defaults to the league's
+        /// final week, playoffs included.
         #[clap(long)]
         through_week: Option<Week>,
 
