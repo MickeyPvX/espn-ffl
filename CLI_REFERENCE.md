@@ -258,8 +258,8 @@ espn-ffl waivers --week 10 -p TE -p "D/ST" --backups 2
 - `--top <N>` - Maximum claims to list (default: 5)
 - `--backups <N>` - Backups under each claim, for when its free agent is taken first (default: 1)
 - `-p, --position <POS>` - Only consider free agents at these positions (repeatable)
-- `--through-week <WEEK>` - Last week counted for a swap's season impact (default: end of the
-  regular season)
+- `--through-week <WEEK>` - Last week counted for a swap's season impact (default: the league's
+  final week, playoffs included)
 - `--team <NAME>` / `--team-id <ID>`, `-l, --league-id`, `-s, --season`, `--refresh`, `--json`
 
 ```text
@@ -268,6 +268,7 @@ Win chance with your best current lineup: 53.9%
 
 1. Add Dominic Zvada (K 10.8), drop Calvin Ridley (WR 2.9)
    53.9% → 67.4% (+13.5)   season +14.9
+   Also keeps him from Da illest: +1.2 over their next-best pickup
    Backup if Dominic Zvada is taken: add Jason Sanders (K 9.9), drop Calvin Ridley
       53.9% → 66.3% (+12.4)   season +10.7
 
@@ -282,10 +283,14 @@ cancelling any claim whose drop player is already gone):
 
 1. Each claim is the add/drop that most raises your chance of winning this week's matchup
    (with no matchup, your projected lineup points), assuming the claims above it went through.
-   Win chances assume both teams start their best lineup.
+   Win chances assume both teams start their best lineup. A claim also counts what it keeps
+   from your opponent, assuming they would pick up the free agent who helps them most: that
+   player is worth the gap to their next-best pickup, and one of several equal options is
+   worth nothing to block. It shows as an `Also keeps him from …` line, and a claim can be
+   worth making for that alone (a block), as long as the drop costs you nothing later.
 2. Its backups are the next-best adds **at the same position, with the same drop**, each
-   standing in for the adds above it if those were taken by teams with higher priority. Because they drop the same player, ESPN cancels
-   them once one of them goes through.
+   standing in for the adds above it if those were taken by teams with higher priority.
+   Because they drop the same player, ESPN cancels them once one of them goes through.
 3. Submit claim 1, its backups, claim 2, its backups, and so on.
 
 Guard rails:
@@ -295,9 +300,15 @@ Guard rails:
 - **Season**: projected starting-lineup points the swap gains through `--through-week`. A swap
   that would cost season points is never suggested, so a one-week bump never comes from
   dropping someone you need later (or from leaving a later bye week uncovered).
-- **Drops**: like-for-like swaps are preferred when they're just as good this week; otherwise
-  the player with the least rest-of-season value goes first. Injured players (Q/D/O/IR),
-  players on bye this week and locked players are never suggested as drops.
+- **Drops**: your whole roster outside the IR slot is considered, bench and injured players
+  included. Among drops that are just as good this week, the one that keeps the most
+  rest-of-season value goes first, then a like-for-like swap, then the weakest player.
+  Locked players are never dropped.
+  - A player **out this week** (out, doubtful or IR designation) is judged on the weeks after
+    this one only: he can go if the swap costs nothing after this week.
+  - A player **on bye** is only dropped when the swap gains at least 3 projected
+    starting-lineup points a week over the rest of the season (`--through-week`), never in
+    the last week counted. Drops show their status, e.g. `(WR 0.0, BYE)`.
 - **Adds**: free agents who are injured (questionable included) or on bye this week are
   never suggested.
 - Bench depth as injury insurance is not valued, so check that a suggested drop isn't your

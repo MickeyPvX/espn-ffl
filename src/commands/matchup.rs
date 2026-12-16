@@ -41,11 +41,56 @@ pub struct MatchupParams {
     pub as_json: bool,
 }
 
-/// One week of a league schedule, as returned by the `mMatchupScore` view.
+/// The league schedule, from the `mMatchupScore` and `mSettings` views.
 #[derive(Debug, Deserialize)]
 struct ScheduleResponse {
     #[serde(default)]
     schedule: Vec<ScheduledMatchup>,
+    #[serde(default)]
+    settings: Option<ScheduleSettingsEnvelope>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ScheduleSettingsEnvelope {
+    #[serde(rename = "scheduleSettings", default)]
+    schedule_settings: ScheduleSettings,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ScheduleSettings {
+    /// Scoring periods (weeks) in each matchup period, playoffs included. A playoff round
+    /// can span two weeks.
+    #[serde(rename = "matchupPeriods", default)]
+    matchup_periods: HashMap<String, Vec<u16>>,
+}
+
+impl ScheduleResponse {
+    fn matchup_periods(&self) -> Option<&HashMap<String, Vec<u16>>> {
+        self.settings
+            .as_ref()
+            .map(|s| &s.schedule_settings.matchup_periods)
+            .filter(|m| !m.is_empty())
+    }
+
+    /// The matchup period `week` falls in; the week itself when the settings don't say.
+    fn period_of(&self, week: u16) -> u16 {
+        self.matchup_periods()
+            .and_then(|periods| {
+                periods
+                    .iter()
+                    .find(|(_, weeks)| weeks.contains(&week))
+                    .and_then(|(period, _)| period.parse().ok())
+            })
+            .unwrap_or(week)
+    }
+
+    /// The league's final week, playoffs included: the last week of its last matchup period,
+    /// or the last scheduled period when the settings don't say.
+    fn last_week(&self) -> Option<u16> {
+        self.matchup_periods()
+            .and_then(|periods| periods.values().flatten().copied().max())
+            .or_else(|| self.schedule.iter().map(|m| m.matchup_period_id).max())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,9 +107,7 @@ struct MatchupSide {
     team_id: u32,
 }
 
-/// The team `team_id` plays in `period`, if the schedule has one.
-///
-/// Regular-season matchup periods are one week each, so the period number is the week.
+/// The team `team_id` plays in matchup `period`, if the schedule has one.
 fn scheduled_opponent(schedule: &ScheduleResponse, period: u16, team_id: u32) -> Option<u32> {
     schedule
         .schedule
@@ -121,8 +164,8 @@ pub(crate) struct MatchupContext {
     pub my_team_id: u32,
     /// This week's opponent, if the schedule (or `--opponent`) names one.
     pub opponent_id: Option<u32>,
-    /// Final week of the regular season, from the league schedule.
-    pub last_regular_week: u16,
+    /// The league's final week, playoffs included, from its schedule settings.
+    pub last_week: u16,
     variance_model: VarianceModel,
     squared_misses: HashMap<PlayerId, Vec<f64>>,
 }
@@ -151,14 +194,9 @@ impl MatchupContext {
             })?
             .id;
 
-        let raw = get_league_view(league_id, season, &["mMatchupScore"]).await?;
+        let raw = get_league_view(league_id, season, &["mMatchupScore", "mSettings"]).await?;
         let schedule: ScheduleResponse = serde_json::from_value(raw)?;
-        let last_regular_week = schedule
-            .schedule
-            .iter()
-            .map(|m| m.matchup_period_id)
-            .max()
-            .unwrap_or(week.as_u16());
+        let last_week = schedule.last_week().unwrap_or(week.as_u16());
 
         let opponent_id = match opponent {
             Some(name) => league
@@ -166,7 +204,7 @@ impl MatchupContext {
                 .iter()
                 .find(|t| t.id != my_team_id && t.name_matches(name))
                 .map(|t| t.id),
-            None => scheduled_opponent(&schedule, week.as_u16(), my_team_id),
+            None => scheduled_opponent(&schedule, schedule.period_of(week.as_u16()), my_team_id),
         };
 
         // Variance curves use all earlier history; per-player spread uses this season only.
@@ -197,7 +235,7 @@ impl MatchupContext {
             league,
             my_team_id,
             opponent_id,
-            last_regular_week,
+            last_week,
             variance_model,
             squared_misses,
         })
@@ -562,6 +600,24 @@ mod tests {
         assert_eq!(scheduled_opponent(&schedule, 9, 2), Some(1));
         assert_eq!(scheduled_opponent(&schedule, 15, 1), None);
         assert_eq!(scheduled_opponent(&schedule, 11, 1), None);
+        // Without schedule settings, a week is its own period and the last period ends it.
+        assert_eq!(schedule.period_of(10), 10);
+        assert_eq!(schedule.last_week(), Some(15));
+    }
+
+    #[test]
+    fn schedule_settings_map_playoff_weeks_to_periods() {
+        let schedule: ScheduleResponse = serde_json::from_value(serde_json::json!({
+            "schedule": [{"matchupPeriodId": 15, "home": {"teamId": 1}, "away": {"teamId": 2}}],
+            "settings": {"scheduleSettings": {"matchupPeriods": {
+                "14": [14], "15": [15], "16": [16, 17]
+            }}}
+        }))
+        .unwrap();
+        // The final two-week round runs through week 17, past any scheduled matchup.
+        assert_eq!(schedule.last_week(), Some(17));
+        assert_eq!(schedule.period_of(17), 16);
+        assert_eq!(schedule.period_of(15), 15);
     }
 
     #[test]

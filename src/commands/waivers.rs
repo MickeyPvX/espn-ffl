@@ -1,16 +1,22 @@
 //! Waiver command: the claims to submit this week, in priority order.
 //!
 //! Each claim is the add/drop that most improves your chance of winning this week's matchup,
-//! assuming the claims above it went through, plus a backup in case its free agent is taken
-//! by another team first. A backup drops the same player as its claim: ESPN processes claims
-//! in order and cancels one whose drop player is already gone, so the backup only goes
-//! through if the claim above it failed.
+//! counting both what the add does for your lineup and what it keeps from your opponent's
+//! (a player you claim is one they can't start against you), assuming the claims above it
+//! went through, plus a backup in case its free agent is taken by another team first. A
+//! backup drops the same player as its claim: ESPN processes claims in order and cancels one
+//! whose drop player is already gone, so the backup only goes through if the claim above it
+//! failed.
 //!
-//! Guard rails: every claim keeps a full team (no starting slot the roster could fill before
-//! is left unfillable); a swap is never offered if it would cost projected starting-lineup
-//! points over the rest of the regular season; injured players and players on bye are never
-//! suggested as drops (their projections this week say nothing about their value); and free
-//! agents who are injured (questionable included) or on bye are never suggested as adds.
+//! Every player on the roster outside the IR slot is a drop candidate, benched and injured
+//! players included. Guard rails: every claim keeps a full team (no starting slot the roster
+//! could fill before is left unfillable); a swap is never offered if it would cost projected
+//! starting-lineup points over the rest of the season (playoffs included); a player who is out this week
+//! (out, doubtful or on injured reserve) is judged on the weeks after this one only, since
+//! his zero this week says nothing about his value; a player on bye is only dropped when the
+//! swap gains at least [`BYE_DROP_GAIN_PER_WEEK`] starting-lineup points a week after this
+//! one; and free agents who are injured (questionable included) or on bye are never
+//! suggested as adds.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +44,14 @@ const SEASON_TOLERANCE: f64 = 0.5;
 /// This-week scores closer than this are treated as equal when choosing a drop.
 const WEEK_TIE: f64 = 1e-6;
 
+/// Projected starting-lineup points a week, over the weeks after this one, that dropping a
+/// player on bye must gain. A bye makes any healthy pickup look better this week, so only a
+/// clear rest-of-season upgrade justifies the cut.
+const BYE_DROP_GAIN_PER_WEEK: f64 = 3.0;
+
+/// Injury designations that mean a player will (likely) not play this week.
+const OUT_THIS_WEEK: [&str; 3] = ["OUT", "DOUBTFUL", "INJURY_RESERVE"];
+
 /// Parameters for the waivers command.
 #[derive(Debug, Clone)]
 pub struct WaiversParams {
@@ -51,7 +65,7 @@ pub struct WaiversParams {
     pub top: usize,
     /// Backups to list under each claim.
     pub backups: usize,
-    /// Last week counted for the season column; defaults to the end of the regular season.
+    /// Last week counted for the season column; defaults to the league's final week, playoffs included.
     pub through_week: Option<Week>,
     pub refresh: bool,
     pub as_json: bool,
@@ -65,11 +79,26 @@ enum Member {
 }
 
 /// How good a roster is: this week's objective (win probability, or projected points when
-/// there is no matchup) and projected starting-lineup points through the season.
+/// there is no matchup), projected starting-lineup points through the season, and the part
+/// of those points after this week.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RosterScore {
     week: f64,
     season: f64,
+    future: f64,
+}
+
+/// When a roster member may be cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropRule {
+    /// Locked into this week's lineup.
+    Never,
+    /// Judged on the whole season, this week included.
+    Normal,
+    /// Out this week: judged on the weeks after this one only.
+    Out,
+    /// On bye: only for a large gain in the weeks after this one.
+    Bye,
 }
 
 /// One planned claim, as indices into the free agents and the roster at that point.
@@ -79,21 +108,29 @@ struct PlannedClaim {
     drop: Option<Member>,
     before: RosterScore,
     after: RosterScore,
+    /// This week's objective you would lose if this week's opponent got `add` instead,
+    /// beyond what their next-best pickup would cost you.
+    denied: f64,
     /// Fallback adds at the same position with the same drop, best first: each assumes `add`
-    /// and the backups above it were taken by other teams.
-    backups: Vec<(usize, RosterScore)>,
+    /// and the backups above it were taken by other teams. Each carries its own `denied`.
+    backups: Vec<(usize, RosterScore, f64)>,
 }
 
 /// What the planner needs to know about the league, roster and free agents.
 trait ClaimModel {
     fn free_agents(&self) -> usize;
-    /// Whether this member may be cut (not locked, injured or on bye).
-    fn droppable(&self, member: Member) -> bool;
+    /// When this member may be cut.
+    fn drop_rule(&self, member: Member) -> DropRule;
+    /// Weeks after this one counted in [`RosterScore::future`].
+    fn future_weeks(&self) -> usize;
     /// Long-term value, to cut the weakest of otherwise equal drops.
     fn value(&self, member: Member) -> f64;
     /// Whether a free agent plays the same position as a roster member (like-for-like swap).
     fn same_position(&self, add: usize, member: Member) -> bool;
     fn score(&self, roster: &[Member]) -> RosterScore;
+    /// How much this week's objective would fall if this week's opponent added free agent
+    /// `add` to their lineup options. Zero without a matchup.
+    fn threat(&self, roster: &[Member], add: usize) -> f64;
     /// Starting slots the roster cannot fill by position (one entry per opening).
     fn unfilled_slots(&self, roster: &[Member]) -> Vec<u8>;
 }
@@ -106,6 +143,37 @@ fn keeps_full_team(before: &[u8], after: &[u8]) -> bool {
         .all(|&slot| count(after, slot) <= count(before, slot))
 }
 
+/// What claiming each free agent in `pool` keeps from the opponent, given their threats.
+///
+/// The opponent can take only their best free agent, and claiming him leaves them the next
+/// best, so he is worth the gap to the runner-up (or to standing pat) and everyone else is
+/// worth nothing: blocking one of several equal options blocks nothing.
+fn marginal_denials(threats: &[(usize, f64)]) -> HashMap<usize, f64> {
+    let mut best: Option<(usize, f64)> = None;
+    let mut second = 0.0_f64;
+    for &(a, t) in threats {
+        match best {
+            Some((_, b)) if t <= b => second = second.max(t),
+            _ => {
+                if let Some((_, b)) = best {
+                    second = second.max(b);
+                }
+                best = Some((a, t));
+            }
+        }
+    }
+    threats
+        .iter()
+        .map(|&(a, _)| {
+            let d = match best {
+                Some((top, t)) if top == a => (t - second).max(0.0),
+                _ => 0.0,
+            };
+            (a, d)
+        })
+        .collect()
+}
+
 /// Order two candidate results: better this week first, ties within [`WEEK_TIE`].
 fn cmp_week(a: f64, b: f64) -> std::cmp::Ordering {
     if (a - b).abs() < WEEK_TIE {
@@ -115,9 +183,11 @@ fn cmp_week(a: f64, b: f64) -> std::cmp::Ordering {
     }
 }
 
-/// Build the claim list: up to `max_claims` claims, each raising this week's objective by at
-/// least `min_gain` from the roster left by the claims above it, with up to `backups`
-/// fallback adds each.
+/// Build the claim list: up to `max_claims` claims, each worth at least `min_gain` this week
+/// from the roster left by the claims above it, with up to `backups` fallback adds each.
+///
+/// A claim is worth what it raises your own objective plus what it denies your opponent:
+/// a free agent on your roster is one they can't start against you.
 fn plan_claims(
     model: &impl ClaimModel,
     mut roster: Vec<Member>,
@@ -130,75 +200,106 @@ fn plan_claims(
     let mut current = model.score(&roster);
 
     // Result of adding `add` and dropping `drop` from the current roster, if the swap is
-    // allowed: it must keep a full team, must not cost season points, and must help this week.
-    let swap = |roster: &[Member], current: RosterScore, add: usize, drop: Option<Member>| {
-        let mut next: Vec<Member> = roster
-            .iter()
-            .copied()
-            .filter(|m| Some(*m) != drop)
-            .collect();
-        next.push(Member::Free(add));
-        if !keeps_full_team(&model.unfilled_slots(roster), &model.unfilled_slots(&next)) {
-            return None;
-        }
-        let after = model.score(&next);
-        let allowed = after.season >= current.season - SEASON_TOLERANCE
-            && after.week - current.week >= min_gain;
-        allowed.then_some(after)
-    };
+    // allowed: it must keep a full team, must not cost season points (only the weeks after
+    // this one for a player out this week; a large gain there for one on bye), and must help
+    // this week.
+    let bye_gain = BYE_DROP_GAIN_PER_WEEK * model.future_weeks() as f64;
+    let swap =
+        |roster: &[Member], current: RosterScore, add: usize, drop: Option<Member>, denied: f64| {
+            let mut next: Vec<Member> = roster
+                .iter()
+                .copied()
+                .filter(|m| Some(*m) != drop)
+                .collect();
+            next.push(Member::Free(add));
+            if !keeps_full_team(&model.unfilled_slots(roster), &model.unfilled_slots(&next)) {
+                return None;
+            }
+            let after = model.score(&next);
+            let keeps_value = match drop.map_or(DropRule::Normal, |d| model.drop_rule(d)) {
+                DropRule::Never => false,
+                DropRule::Normal => after.season >= current.season - SEASON_TOLERANCE,
+                DropRule::Out => after.future >= current.future - SEASON_TOLERANCE,
+                DropRule::Bye => {
+                    model.future_weeks() > 0 && after.future - current.future >= bye_gain
+                }
+            };
+            let allowed = keeps_value && after.week - current.week + denied >= min_gain;
+            allowed.then_some((after, denied))
+        };
+    // A swap's worth this week, own gain and denial together (`current` is shared).
+    let worth = |after: &RosterScore, denied: f64| after.week + denied;
 
     while plan.len() < max_claims {
         let available: Vec<usize> = (0..model.free_agents())
             .filter(|a| !roster.contains(&Member::Free(*a)))
             .collect();
+        let threats: Vec<(usize, f64)> = available
+            .iter()
+            .map(|&a| (a, model.threat(&roster, a)))
+            .collect();
+        let denials = marginal_denials(&threats);
         let mut drops: Vec<Option<Member>> = roster
             .iter()
             .copied()
-            .filter(|m| model.droppable(*m))
+            .filter(|m| model.drop_rule(*m) != DropRule::Never)
             .map(Some)
             .collect();
         if open_spots > 0 {
             drops.push(None);
         }
 
-        // Each free agent's best swap. Among drops that are equally good this week, prefer a
-        // like-for-like swap, then the one that keeps the most season value, then the
-        // weakest player.
+        // Each free agent's best swap. Among drops that are equally good this week, prefer the
+        // one that keeps the most season value, then a like-for-like swap, then the weakest
+        // player.
         let rank_drop = |add: usize, d: &Option<Member>, after: &RosterScore| {
             let same = d.is_some_and(|m| model.same_position(add, m));
             let cut = d.map(|m| -model.value(m)).unwrap_or(f64::INFINITY);
-            (after.week, same, after.season, cut)
+            (after.week, after.season, same, cut)
         };
         let best = available
             .iter()
             .filter_map(|&add| {
                 drops
                     .iter()
-                    .filter_map(|&d| swap(&roster, current, add, d).map(|after| (add, d, after)))
+                    .filter_map(|&d| {
+                        swap(&roster, current, add, d, denials[&add])
+                            .map(|(after, denied)| (add, d, after, denied))
+                    })
                     .max_by(|x, y| {
-                        let (wa, sa, ssa, ca) = rank_drop(add, &x.1, &x.2);
-                        let (wb, sb, ssb, cb) = rank_drop(add, &y.1, &y.2);
+                        let (wa, ssa, sa, ca) = rank_drop(add, &x.1, &x.2);
+                        let (wb, ssb, sb, cb) = rank_drop(add, &y.1, &y.2);
                         cmp_week(wa, wb)
-                            .then(sa.cmp(&sb))
                             .then(ssa.total_cmp(&ssb))
+                            .then(sa.cmp(&sb))
                             .then(ca.total_cmp(&cb))
                     })
             })
-            .max_by(|x, y| cmp_week(x.2.week, y.2.week).then(x.2.season.total_cmp(&y.2.season)));
+            .max_by(|x, y| {
+                cmp_week(worth(&x.2, x.3), worth(&y.2, y.3)).then(x.2.season.total_cmp(&y.2.season))
+            });
 
-        let Some((add, drop, after)) = best else {
+        let Some((add, drop, after, denied)) = best else {
             break;
         };
 
         // Backups: the next-best adds at the same position with the same drop, standing in for
         // `add` when it (and the backups above) are claimed first by higher-priority teams.
-        let mut fallback: Vec<(usize, RosterScore)> = available
+        // With `add` gone, what each keeps from the opponent is judged without him.
+        let without_add: Vec<(usize, f64)> =
+            threats.iter().copied().filter(|(a, _)| *a != add).collect();
+        let backup_denials = marginal_denials(&without_add);
+        let mut fallback: Vec<(usize, RosterScore, f64)> = available
             .iter()
             .filter(|&&b| b != add && model.same_position(add, Member::Free(b)))
-            .filter_map(|&b| swap(&roster, current, b, drop).map(|after| (b, after)))
+            .filter_map(|&b| {
+                swap(&roster, current, b, drop, backup_denials[&b])
+                    .map(|(after, denied)| (b, after, denied))
+            })
             .collect();
-        fallback
-            .sort_by(|x, y| cmp_week(y.1.week, x.1.week).then(y.1.season.total_cmp(&x.1.season)));
+        fallback.sort_by(|x, y| {
+            cmp_week(worth(&y.1, y.2), worth(&x.1, x.2)).then(y.1.season.total_cmp(&x.1.season))
+        });
         fallback.truncate(backups);
 
         plan.push(PlannedClaim {
@@ -206,6 +307,7 @@ fn plan_claims(
             drop,
             before: current,
             after,
+            denied,
             backups: fallback,
         });
 
@@ -240,6 +342,9 @@ struct League<'a> {
     slots: &'a std::collections::BTreeMap<u8, u32>,
     /// Opponent's best lineup `(mean, variance)`; `None` without a matchup.
     opponent: Option<(f64, f64)>,
+    /// Opponent's best lineup with each free agent added (same order as `free`); empty
+    /// without a matchup.
+    opponent_with: Vec<(f64, f64)>,
 }
 
 impl League<'_> {
@@ -249,6 +354,13 @@ impl League<'_> {
             Member::Free(i) => &self.free[i],
         }
     }
+
+    fn players(&self, roster: &[Member], week: usize) -> Vec<LineupPlayer> {
+        roster
+            .iter()
+            .map(|m| self.get(*m).weekly[week].clone())
+            .collect()
+    }
 }
 
 impl ClaimModel for League<'_> {
@@ -256,12 +368,28 @@ impl ClaimModel for League<'_> {
         self.free.len()
     }
 
-    fn droppable(&self, m: Member) -> bool {
+    fn drop_rule(&self, m: Member) -> DropRule {
         let e = self.get(m);
         let now = &e.weekly[0];
-        // Injured players are projected at zero while out, which says nothing about their
-        // value once back; a bye says nothing about the rest of the season either.
-        !now.locked && now.injury_status.is_none() && !e.on_bye
+        if now.locked {
+            DropRule::Never
+        } else if e.on_bye {
+            DropRule::Bye
+        } else if now
+            .injury_status
+            .as_deref()
+            .is_some_and(|s| OUT_THIS_WEEK.contains(&s))
+        {
+            DropRule::Out
+        } else {
+            DropRule::Normal
+        }
+    }
+
+    fn future_weeks(&self) -> usize {
+        self.mine
+            .first()
+            .map_or(0, |e| e.weekly.len().saturating_sub(1))
     }
 
     fn value(&self, m: Member) -> f64 {
@@ -273,22 +401,33 @@ impl ClaimModel for League<'_> {
     }
 
     fn score(&self, roster: &[Member]) -> RosterScore {
-        let week_players = |w: usize| -> Vec<LineupPlayer> {
-            roster
-                .iter()
-                .map(|m| self.get(*m).weekly[w].clone())
-                .collect()
-        };
+        let week_players = |w: usize| self.players(roster, w);
         let now = week_players(0);
         let week = match self.opponent {
             Some((mean, var)) => best_lineup_for_matchup(&now, self.slots, mean, var).1,
             None => max_projection_lineup(&now, self.slots).mean,
         };
-        let weeks = self.mine.first().map_or(1, |e| e.weekly.len());
-        let season = (0..weeks)
+        let this_week = max_projection_lineup(&now, self.slots).mean;
+        let future: f64 = (1..=self.future_weeks())
             .map(|w| max_projection_lineup(&week_players(w), self.slots).mean)
             .sum();
-        RosterScore { week, season }
+        RosterScore {
+            week,
+            season: this_week + future,
+            future,
+        }
+    }
+
+    fn threat(&self, roster: &[Member], add: usize) -> f64 {
+        let (Some((mean, var)), Some(&(mean_with, var_with))) =
+            (self.opponent, self.opponent_with.get(add))
+        else {
+            return 0.0;
+        };
+        let now = self.players(roster, 0);
+        let as_is = best_lineup_for_matchup(&now, self.slots, mean, var).1;
+        let if_theirs = best_lineup_for_matchup(&now, self.slots, mean_with, var_with).1;
+        (as_is - if_theirs).max(0.0)
     }
 
     fn unfilled_slots(&self, roster: &[Member]) -> Vec<u8> {
@@ -308,6 +447,9 @@ struct ClaimPlayer {
     position: String,
     /// ESPN's projection this week.
     projection: f64,
+    /// `"BYE"` or the injury designation, when there is one this week.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
 }
 
 impl ClaimPlayer {
@@ -318,6 +460,11 @@ impl ClaimPlayer {
             name: now.name.clone(),
             position: now.position.to_string(),
             projection: now.mean,
+            status: if e.on_bye {
+                Some("BYE".to_string())
+            } else {
+                now.injury_status.clone()
+            },
         }
     }
 }
@@ -327,6 +474,8 @@ impl ClaimPlayer {
 struct Backup {
     add: ClaimPlayer,
     after: f64,
+    /// This week's objective you would lose if your opponent got this add instead.
+    denied: f64,
     season_change: f64,
 }
 
@@ -341,6 +490,9 @@ struct Claim {
     /// This week's win probability (or projected points with no matchup) before and after.
     before: f64,
     after: f64,
+    /// How much lower `before` would be if your opponent got this add instead: the value of
+    /// keeping him from them, on top of `after - before`.
+    denied: f64,
     /// Projected starting-lineup points gained through `through_week`.
     season_change: f64,
     /// Fallbacks in order; each assumes the adds above it were taken.
@@ -376,7 +528,7 @@ pub async fn handle_waivers(params: WaiversParams) -> Result<()> {
     let through = params
         .through_week
         .map(|w| w.as_u16())
-        .unwrap_or(ctx.last_regular_week)
+        .unwrap_or(ctx.last_week)
         .max(ctx.week.as_u16());
     let weeks: Vec<Week> = (ctx.week.as_u16()..=through).map(Week::new).collect();
 
@@ -411,7 +563,8 @@ pub async fn handle_waivers(params: WaiversParams) -> Result<()> {
         Some((weekly, on_bye))
     };
 
-    // My roster: IR stashes stay put; everyone else is a lineup option and a drop candidate.
+    // My roster: IR-slot stashes stay put (dropping one frees no bench spot); everyone else,
+    // injured or not, is a lineup option and a drop candidate.
     // This week's entries keep their real slot and lock, so locked players stay in place.
     let me = ctx.me();
     let this_week: HashMap<i64, LineupPlayer> = ctx
@@ -490,18 +643,34 @@ pub async fn handle_waivers(params: WaiversParams) -> Result<()> {
         *n <= SHORTLIST_PER_POSITION
     });
 
+    // The opponent's best lineup as is, and with each free agent added: a player you claim
+    // is one they can't start against you.
     let opponent = ctx.opponent().ok();
-    let opponent_lineup = opponent.map(|opp| {
-        let theirs = ctx.roster_players(opp);
-        let lineup = max_projection_lineup(&theirs, &ctx.slots);
+    let best = |players: &[LineupPlayer]| {
+        let lineup = max_projection_lineup(players, &ctx.slots);
         (lineup.mean, lineup.variance)
-    });
+    };
+    let opponent_lineup = opponent.map(|opp| best(&ctx.roster_players(opp)));
+    let opponent_with: Vec<(f64, f64)> = match opponent {
+        Some(opp) => {
+            let theirs = ctx.roster_players(opp);
+            free.iter()
+                .map(|e| {
+                    let mut with = theirs.clone();
+                    with.push(e.weekly[0].clone());
+                    best(&with)
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
 
     let league = League {
         mine,
         free,
         slots: &ctx.slots,
         opponent: opponent_lineup,
+        opponent_with,
     };
     let min_gain = if opponent_lineup.is_some() {
         0.001 // a tenth of a percentage point
@@ -526,13 +695,15 @@ pub async fn handle_waivers(params: WaiversParams) -> Result<()> {
             drop: c.drop.map(|d| ClaimPlayer::new(league.get(d))),
             before: c.before.week,
             after: c.after.week,
+            denied: c.denied,
             season_change: c.after.season - c.before.season,
             backups: c
                 .backups
                 .iter()
-                .map(|&(b, after)| Backup {
+                .map(|&(b, after, denied)| Backup {
                     add: ClaimPlayer::new(&league.free[b]),
                     after: after.week,
+                    denied,
                     season_change: after.season - c.before.season,
                 })
                 .collect(),
@@ -558,7 +729,13 @@ pub async fn handle_waivers(params: WaiversParams) -> Result<()> {
 }
 
 fn player_text(p: &ClaimPlayer) -> String {
-    format!("{} ({} {:.1})", p.name, p.position, p.projection)
+    match &p.status {
+        Some(status) => format!(
+            "{} ({} {:.1}, {})",
+            p.name, p.position, p.projection, status
+        ),
+        None => format!("{} ({} {:.1})", p.name, p.position, p.projection),
+    }
 }
 
 /// Render the report as text.
@@ -579,6 +756,14 @@ fn report_text(r: &WaiverReport) -> String {
         };
         format!("{} → {} ({delta:+.1})", fmt_score(before), fmt_score(after))
     };
+    // What keeping the add from your opponent is worth, when it is worth anything.
+    let blocks = |denied: f64, indent: &str| match &r.opponent {
+        Some(opp) if denied * 100.0 >= 0.05 => format!(
+            "{indent}Also keeps him from {opp}: {:+.1} over their next-best pickup\n",
+            denied * 100.0
+        ),
+        _ => String::new(),
+    };
 
     let mut out = match &r.opponent {
         Some(opp) => format!("Waiver claims · week {} · {} vs {}\n", r.week, r.team, opp),
@@ -589,7 +774,7 @@ fn report_text(r: &WaiverReport) -> String {
     };
     let Some(first) = r.claims.first() else {
         out +=
-            "\nNo healthy free agent improves your lineup this week without costing you later.\n";
+            "\nNo healthy free agent improves your chances this week without costing you later.\n";
         return out;
     };
     out += &format!(
@@ -616,6 +801,7 @@ fn report_text(r: &WaiverReport) -> String {
             change(c.before, c.after),
             c.season_change
         );
+        out += &blocks(c.denied, "   ");
         let drop_name = match &c.drop {
             Some(d) => format!("drop {}", d.name),
             None => "use your open roster spot".to_string(),
@@ -631,6 +817,7 @@ fn report_text(r: &WaiverReport) -> String {
                 change(c.before, b.after),
                 b.season_change
             );
+            out += &blocks(b.denied, "      ");
             taken.push(b.add.name.clone());
         }
         if c.backups.is_empty() && r.backups_requested > 0 {
@@ -642,9 +829,12 @@ fn report_text(r: &WaiverReport) -> String {
     out += &format!(
         "Submit in this order: claim 1, its backups, claim 2, its backups, and so on. Backups drop\n\
          the same player as their claim, so ESPN cancels them once one goes through. Each claim\n\
-         assumes the ones above it succeeded. Season: projected starting-lineup points gained\n\
-         through week {}. Every claim keeps a full team. Injured and on-bye players are never\n\
-         suggested as drops or adds (questionable counts as injured).\n",
+         assumes the ones above it succeeded. Claims are ranked by what they add to your win\n\
+         chance plus what they keep from your opponent (beyond their next-best pickup).\n\
+         Season: projected starting-lineup points gained through week {}. Every claim keeps a\n\
+         full team. Your whole roster outside the IR slot can be dropped: players out this week\n\
+         are judged on later weeks only, and players on bye only for a big rest-of-season gain.\n\
+         Injured (questionable included) and on-bye free agents are never suggested as adds.\n",
         r.through_week
     );
     out
@@ -655,12 +845,21 @@ mod tests {
     use super::*;
 
     /// Toy model: each member has `(this week, season)` values and a position; a roster
-    /// scores the sum of its best `starters` values in each.
+    /// scores the sum of its best `starters` values in each, and its future as the best
+    /// `starters` of season minus this week.
+    #[derive(Default)]
     struct Toy {
         mine: Vec<(f64, f64, u8)>,
         free: Vec<(f64, f64, u8)>,
         starters: usize,
         undroppable: Vec<usize>,
+        /// Out this week.
+        out: Vec<usize>,
+        /// On bye this week.
+        bye: Vec<usize>,
+        future_weeks: usize,
+        /// What each free agent would cost you in the opponent's hands (missing: nothing).
+        threat: Vec<f64>,
         /// Positions the lineup needs one of each; a missing one is an unfilled slot.
         required: Vec<u8>,
     }
@@ -689,8 +888,16 @@ mod tests {
         fn free_agents(&self) -> usize {
             self.free.len()
         }
-        fn droppable(&self, m: Member) -> bool {
-            !matches!(m, Member::Mine(i) if self.undroppable.contains(&i))
+        fn drop_rule(&self, m: Member) -> DropRule {
+            match m {
+                Member::Mine(i) if self.undroppable.contains(&i) => DropRule::Never,
+                Member::Mine(i) if self.bye.contains(&i) => DropRule::Bye,
+                Member::Mine(i) if self.out.contains(&i) => DropRule::Out,
+                _ => DropRule::Normal,
+            }
+        }
+        fn future_weeks(&self) -> usize {
+            self.future_weeks
         }
         fn value(&self, m: Member) -> f64 {
             self.get(m).1
@@ -699,15 +906,19 @@ mod tests {
             self.free[add].2 == self.get(m).2
         }
         fn score(&self, roster: &[Member]) -> RosterScore {
-            let top = |pick: fn((f64, f64, u8)) -> f64| {
+            let top = |pick: &dyn Fn((f64, f64, u8)) -> f64| {
                 let mut v: Vec<f64> = roster.iter().map(|m| pick(self.get(*m))).collect();
                 v.sort_by(|a, b| b.total_cmp(a));
                 v.iter().take(self.starters).sum::<f64>()
             };
             RosterScore {
-                week: top(|v| v.0),
-                season: top(|v| v.1),
+                week: top(&|v| v.0),
+                season: top(&|v| v.1),
+                future: top(&|v| v.1 - v.0),
             }
+        }
+        fn threat(&self, _roster: &[Member], add: usize) -> f64 {
+            self.threat.get(add).copied().unwrap_or(0.0)
         }
         fn unfilled_slots(&self, roster: &[Member]) -> Vec<u8> {
             self.required
@@ -733,6 +944,7 @@ mod tests {
             starters: 2,
             undroppable: vec![],
             required: vec![],
+            ..Toy::default()
         };
         let plan = toy.plan(0, 5);
         assert_eq!(plan.len(), 1);
@@ -753,6 +965,7 @@ mod tests {
             starters: 1,
             undroppable: vec![],
             required: vec![],
+            ..Toy::default()
         };
         let plan = toy.plan(0, 5);
         assert_eq!(plan[0].drop, Some(Member::Mine(0)));
@@ -767,6 +980,7 @@ mod tests {
             starters: 2,
             undroppable: vec![],
             required: vec![],
+            ..Toy::default()
         };
         assert!(toy.plan(0, 5).is_empty());
         // With an open spot the add costs nothing, so it is recommended.
@@ -783,6 +997,7 @@ mod tests {
             starters: 1,
             undroppable: vec![1],
             required: vec![],
+            ..Toy::default()
         };
         let plan = toy.plan(0, 5);
         assert_eq!(plan[0].drop, Some(Member::Mine(0)));
@@ -796,6 +1011,7 @@ mod tests {
             starters: 2,
             undroppable: vec![],
             required: vec![],
+            ..Toy::default()
         };
         let plan = toy.plan(0, 5);
         assert_eq!(plan.len(), 2);
@@ -814,6 +1030,7 @@ mod tests {
             starters: 1,
             undroppable: vec![],
             required: vec![3, 9],
+            ..Toy::default()
         };
         let plan = toy.plan(0, 5);
         assert_eq!(plan.len(), 1);
@@ -829,6 +1046,7 @@ mod tests {
             starters: 2,
             undroppable: vec![],
             required: vec![3, 9],
+            ..Toy::default()
         };
         let plan = toy.plan(0, 5);
         assert_eq!(plan[0].drop, Some(Member::Mine(1)));
@@ -853,9 +1071,129 @@ mod tests {
             starters: 2,
             undroppable: vec![],
             required: vec![],
+            ..Toy::default()
         };
         let plan = toy.plan(0, 1);
         let backups: Vec<usize> = plan[0].backups.iter().map(|b| b.0).collect();
         assert_eq!(backups, vec![2]);
+    }
+
+    #[test]
+    fn an_injured_bench_player_goes_before_a_healthy_one() {
+        // Two starters. Member 2 is out this week with little left after it; member 3 is a
+        // healthy bench player who starts later in the season.
+        let toy = Toy {
+            mine: vec![
+                (20.0, 60.0, 1),
+                (10.0, 30.0, 2),
+                (0.0, 4.0, 3),
+                (5.0, 25.0, 3),
+            ],
+            free: vec![(12.0, 24.0, 3)],
+            starters: 2,
+            out: vec![2],
+            future_weeks: 2,
+            ..Toy::default()
+        };
+        let plan = toy.plan(0, 5);
+        assert_eq!(plan[0].drop, Some(Member::Mine(2)));
+    }
+
+    #[test]
+    fn an_injured_player_is_judged_on_later_weeks_only() {
+        // Member 1 is out this week but a starter after it: no swap may cut him.
+        let toy = Toy {
+            mine: vec![(20.0, 60.0, 1), (0.0, 40.0, 2)],
+            free: vec![(15.0, 30.0, 3)],
+            starters: 2,
+            out: vec![1],
+            future_weeks: 2,
+            ..Toy::default()
+        };
+        assert!(toy.plan(0, 5).is_empty());
+        // Out for good: his later weeks are worth less than the pickup's, so he can go.
+        let toy = Toy {
+            mine: vec![(20.0, 60.0, 1), (0.0, 1.0, 2)],
+            ..toy
+        };
+        assert_eq!(toy.plan(0, 5)[0].drop, Some(Member::Mine(1)));
+    }
+
+    #[test]
+    fn a_player_on_bye_needs_a_big_future_gain() {
+        // Member 1 is on bye: any pickup looks better this week. A small future upgrade is
+        // not enough (two later weeks need 6 points); a big one is.
+        let small = Toy {
+            mine: vec![(20.0, 60.0, 1), (0.0, 30.0, 2)],
+            free: vec![(15.0, 49.0, 3)],
+            starters: 2,
+            bye: vec![1],
+            future_weeks: 2,
+            ..Toy::default()
+        };
+        assert!(small.plan(0, 5).is_empty());
+        let big = Toy {
+            free: vec![(15.0, 51.0, 3)],
+            ..small
+        };
+        assert_eq!(big.plan(0, 5)[0].drop, Some(Member::Mine(1)));
+        // With no weeks left after this one, a bye is never cut.
+        let last = Toy {
+            future_weeks: 0,
+            ..big
+        };
+        assert!(last.plan(0, 5).is_empty());
+    }
+
+    #[test]
+    fn keeping_a_player_from_the_opponent_counts() {
+        // One starter. Free agent 0 helps you more; free agent 1 helps a little but would
+        // help your opponent a lot, so he is worth more overall.
+        let toy = Toy {
+            mine: vec![(10.0, 10.0, 1), (0.0, 0.0, 2), (0.0, 0.0, 2)],
+            free: vec![(13.0, 13.0, 1), (11.0, 11.0, 1)],
+            starters: 1,
+            threat: vec![0.0, 5.0],
+            ..Toy::default()
+        };
+        let plan = toy.plan(0, 5);
+        assert_eq!(plan[0].add, 1);
+        assert_eq!(plan[0].denied, 5.0);
+    }
+
+    #[test]
+    fn blocking_counts_only_the_gap_to_the_opponents_next_option() {
+        let d = marginal_denials(&[(0, 5.0), (1, 4.0), (2, 1.0)]);
+        assert_eq!((d[&0], d[&1], d[&2]), (1.0, 0.0, 0.0));
+        // Equal options: blocking one blocks nothing.
+        let d = marginal_denials(&[(0, 3.0), (1, 3.0)]);
+        assert_eq!((d[&0], d[&1]), (0.0, 0.0));
+        // A lone option is worth all of it; a harmless one nothing.
+        let d = marginal_denials(&[(0, 2.0), (1, -1.0)]);
+        assert_eq!((d[&0], d[&1]), (2.0, 0.0));
+        assert!(marginal_denials(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_block_is_claimed_when_the_drop_costs_nothing() {
+        // The free agent never starts for you, but would for your opponent.
+        let toy = Toy {
+            mine: vec![(10.0, 10.0, 1), (0.0, 0.0, 2)],
+            free: vec![(5.0, 5.0, 3)],
+            starters: 1,
+            threat: vec![2.0],
+            ..Toy::default()
+        };
+        let plan = toy.plan(0, 5);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].drop, Some(Member::Mine(1)));
+        assert_eq!(plan[0].after.week, plan[0].before.week);
+        // Not at the cost of a player you need later.
+        let toy = Toy {
+            mine: vec![(10.0, 10.0, 1), (0.0, 30.0, 2)],
+            starters: 2,
+            ..toy
+        };
+        assert!(toy.plan(0, 5).is_empty());
     }
 }
