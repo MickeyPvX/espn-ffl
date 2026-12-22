@@ -322,6 +322,41 @@ pub fn win_probability(my_mean: f64, my_var: f64, opp_mean: f64, opp_var: f64) -
     normal_cdf((my_mean - opp_mean) / sd)
 }
 
+/// One lineup per risk weight, each with its win probability against the opponent.
+fn candidate_lineups(
+    players: &[LineupPlayer],
+    slots: &BTreeMap<u8, u32>,
+    opp_mean: f64,
+    opp_var: f64,
+) -> Vec<(Lineup, f64)> {
+    (-LAMBDA_STEPS..=LAMBDA_STEPS)
+        .map(|k| {
+            let lambda = k as f64 * LAMBDA_STEP;
+            let lineup = build_lineup(players, slots, |p| p.mean + lambda * p.variance);
+            let wp = win_probability(lineup.mean, lineup.variance, opp_mean, opp_var);
+            (lineup, wp)
+        })
+        .collect()
+}
+
+fn best_of(candidates: &[(Lineup, f64)]) -> f64 {
+    candidates
+        .iter()
+        .map(|(_, wp)| *wp)
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Best win probability over all candidate lineups. Unlike [`best_lineup_for_matchup`]'s
+/// (tie-broken toward projection), it never falls when a player is added.
+pub fn best_win_probability(
+    players: &[LineupPlayer],
+    slots: &BTreeMap<u8, u32>,
+    opp_mean: f64,
+    opp_var: f64,
+) -> f64 {
+    best_of(&candidate_lineups(players, slots, opp_mean, opp_var))
+}
+
 /// The lineup with the best chance of beating an opponent scoring `(opp_mean, opp_var)`.
 ///
 /// Searches lineups that maximise `mean + lambda * variance` across a range of risk weights,
@@ -334,19 +369,8 @@ pub fn best_lineup_for_matchup(
     opp_mean: f64,
     opp_var: f64,
 ) -> (Lineup, f64) {
-    let mut candidates: Vec<(Lineup, f64)> = (-LAMBDA_STEPS..=LAMBDA_STEPS)
-        .map(|k| {
-            let lambda = k as f64 * LAMBDA_STEP;
-            let lineup = build_lineup(players, slots, |p| p.mean + lambda * p.variance);
-            let wp = win_probability(lineup.mean, lineup.variance, opp_mean, opp_var);
-            (lineup, wp)
-        })
-        .collect();
-
-    let best_wp = candidates
-        .iter()
-        .map(|(_, wp)| *wp)
-        .fold(f64::NEG_INFINITY, f64::max);
+    let mut candidates = candidate_lineups(players, slots, opp_mean, opp_var);
+    let best_wp = best_of(&candidates);
     candidates.retain(|(_, wp)| *wp >= best_wp - WIN_PROB_TOLERANCE);
     candidates
         .into_iter()
