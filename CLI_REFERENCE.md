@@ -286,9 +286,10 @@ cancelling any claim whose drop player is already gone):
    Win chances assume both teams start their best lineup. A claim also counts what it keeps
    from your opponent, assuming they would pick up the free agent who helps them most: that
    player is worth the gap to their next-best pickup, and one of several equal options is
-   worth nothing to block. It shows as an `Also keeps him from …` line, and a claim can be
-   worth making for that alone (a block), as long as the drop costs you nothing later.
-   Players you drop go back into their pool: a drop that hands them a better pickup than
+   worth nothing to block. It shows as an `Also keeps him from …` line. Swaps that do
+   nothing for your lineup and only block (at most 3, and only when together they are worth
+   a point of win chance) are listed apart under `Optional blocks`, to submit after the
+   claims; their drops cost you nothing later. Players you drop go back into their pool: a drop that hands them a better pickup than
    they had counts against the claim and shows as `The drop gives … a better pickup`.
 2. Its backups are the next-best adds **at the same position, with the same drop**, each
    standing in for the adds above it if those were taken by teams with higher priority.
