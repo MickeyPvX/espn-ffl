@@ -2,7 +2,8 @@
 //!
 //! Each claim is the add/drop that most improves your chance of winning this week's matchup,
 //! counting both what the add does for your lineup and what it keeps from your opponent's
-//! (a player you claim is one they can't start against you), assuming the claims above it
+//! (a player you claim is one they can't start against you, a player you drop is one they
+//! can), assuming the claims above it
 //! went through, plus a backup in case its free agent is taken by another team first. A
 //! backup drops the same player as its claim: ESPN processes claims in order and cancels one
 //! whose drop player is already gone, so the backup only goes through if the claim above it
@@ -27,7 +28,7 @@ use crate::{
     espn::{
         compute::infer_bye_week,
         http::{get_player_data, PlayerDataRequest},
-        matchup::{best_lineup_for_matchup, max_projection_lineup, LineupPlayer},
+        matchup::{best_win_probability, max_projection_lineup, LineupPlayer},
         types::Player,
     },
     Position, Result, Season, Week,
@@ -128,9 +129,9 @@ trait ClaimModel {
     /// Whether a free agent plays the same position as a roster member (like-for-like swap).
     fn same_position(&self, add: usize, member: Member) -> bool;
     fn score(&self, roster: &[Member]) -> RosterScore;
-    /// How much this week's objective would fall if this week's opponent added free agent
-    /// `add` to their lineup options. Zero without a matchup.
-    fn threat(&self, roster: &[Member], add: usize) -> f64;
+    /// How much this week's objective would fall if this week's opponent added `player`
+    /// (a free agent, or one you cut) to their lineup options. Zero without a matchup.
+    fn threat(&self, roster: &[Member], player: Member) -> f64;
     /// Starting slots the roster cannot fill by position (one entry per opening).
     fn unfilled_slots(&self, roster: &[Member]) -> Vec<u8>;
 }
@@ -143,35 +144,16 @@ fn keeps_full_team(before: &[u8], after: &[u8]) -> bool {
         .all(|&slot| count(after, slot) <= count(before, slot))
 }
 
-/// What claiming each free agent in `pool` keeps from the opponent, given their threats.
-///
-/// The opponent can take only their best free agent, and claiming him leaves them the next
-/// best, so he is worth the gap to the runner-up (or to standing pat) and everyone else is
-/// worth nothing: blocking one of several equal options blocks nothing.
-fn marginal_denials(threats: &[(usize, f64)]) -> HashMap<usize, f64> {
-    let mut best: Option<(usize, f64)> = None;
-    let mut second = 0.0_f64;
-    for &(a, t) in threats {
-        match best {
-            Some((_, b)) if t <= b => second = second.max(t),
-            _ => {
-                if let Some((_, b)) = best {
-                    second = second.max(b);
-                }
-                best = Some((a, t));
-            }
-        }
-    }
-    threats
-        .iter()
-        .map(|&(a, _)| {
-            let d = match best {
-                Some((top, t)) if top == a => (t - second).max(0.0),
-                _ => 0.0,
-            };
-            (a, d)
-        })
-        .collect()
+/// How much a swap lowers the opponent's best pickup: `add` leaves `pool` (threat per player)
+/// and a drop of threat `released` joins it. Negative when the drop hands them more.
+fn net_denial(pool: &[(Member, f64)], add: Member, released: f64) -> f64 {
+    let best = |skip: Option<Member>| {
+        pool.iter()
+            .filter(|(m, _)| Some(*m) != skip)
+            .map(|(_, t)| *t)
+            .fold(0.0, f64::max)
+    };
+    best(None) - best(Some(add)).max(released)
 }
 
 /// Order two candidate results: better this week first, ties within [`WEEK_TIE`].
@@ -230,15 +212,26 @@ fn plan_claims(
     // A swap's worth this week, own gain and denial together (`current` is shared).
     let worth = |after: &RosterScore, denied: f64| after.week + denied;
 
+    // Players cut by the claims above: back in the pool, where the opponent can claim them.
+    let mut released: Vec<Member> = Vec::new();
+
     while plan.len() < max_claims {
         let available: Vec<usize> = (0..model.free_agents())
             .filter(|a| !roster.contains(&Member::Free(*a)))
             .collect();
-        let threats: Vec<(usize, f64)> = available
+        let pool: Vec<(Member, f64)> = available
             .iter()
-            .map(|&a| (a, model.threat(&roster, a)))
+            .map(|&a| Member::Free(a))
+            .chain(released.iter().copied())
+            .map(|m| (m, model.threat(&roster, m)))
             .collect();
-        let denials = marginal_denials(&threats);
+        let if_cut: HashMap<Member, f64> = roster
+            .iter()
+            .map(|&m| (m, model.threat(&roster, m)))
+            .collect();
+        let denial = |pool: &[(Member, f64)], add: usize, drop: Option<Member>| {
+            net_denial(pool, Member::Free(add), drop.map_or(0.0, |d| if_cut[&d]))
+        };
         let mut drops: Vec<Option<Member>> = roster
             .iter()
             .copied()
@@ -250,12 +243,10 @@ fn plan_claims(
         }
 
         // Each free agent's best swap. Among drops that are equally good this week, prefer the
-        // one that keeps the most season value, then a like-for-like swap, then the weakest
-        // player.
-        let rank_drop = |add: usize, d: &Option<Member>, after: &RosterScore| {
-            let same = d.is_some_and(|m| model.same_position(add, m));
+        // one that keeps the most season value, then the lowest-scoring player.
+        let rank_drop = |d: &Option<Member>, after: &RosterScore, denied: f64| {
             let cut = d.map(|m| -model.value(m)).unwrap_or(f64::INFINITY);
-            (after.week, after.season, same, cut)
+            (worth(after, denied), after.season, cut)
         };
         let best = available
             .iter()
@@ -263,15 +254,14 @@ fn plan_claims(
                 drops
                     .iter()
                     .filter_map(|&d| {
-                        swap(&roster, current, add, d, denials[&add])
+                        swap(&roster, current, add, d, denial(&pool, add, d))
                             .map(|(after, denied)| (add, d, after, denied))
                     })
                     .max_by(|x, y| {
-                        let (wa, ssa, sa, ca) = rank_drop(add, &x.1, &x.2);
-                        let (wb, ssb, sb, cb) = rank_drop(add, &y.1, &y.2);
+                        let (wa, ssa, ca) = rank_drop(&x.1, &x.2, x.3);
+                        let (wb, ssb, cb) = rank_drop(&y.1, &y.2, y.3);
                         cmp_week(wa, wb)
                             .then(ssa.total_cmp(&ssb))
-                            .then(sa.cmp(&sb))
                             .then(ca.total_cmp(&cb))
                     })
             })
@@ -286,14 +276,16 @@ fn plan_claims(
         // Backups: the next-best adds at the same position with the same drop, standing in for
         // `add` when it (and the backups above) are claimed first by higher-priority teams.
         // With `add` gone, what each keeps from the opponent is judged without him.
-        let without_add: Vec<(usize, f64)> =
-            threats.iter().copied().filter(|(a, _)| *a != add).collect();
-        let backup_denials = marginal_denials(&without_add);
+        let without_add: Vec<(Member, f64)> = pool
+            .iter()
+            .copied()
+            .filter(|(m, _)| *m != Member::Free(add))
+            .collect();
         let mut fallback: Vec<(usize, RosterScore, f64)> = available
             .iter()
             .filter(|&&b| b != add && model.same_position(add, Member::Free(b)))
             .filter_map(|&b| {
-                swap(&roster, current, b, drop, backup_denials[&b])
+                swap(&roster, current, b, drop, denial(&without_add, b, drop))
                     .map(|(after, denied)| (b, after, denied))
             })
             .collect();
@@ -313,7 +305,10 @@ fn plan_claims(
 
         // Plan the next claim as if this one went through.
         match drop {
-            Some(d) => roster.retain(|m| *m != d),
+            Some(d) => {
+                roster.retain(|m| *m != d);
+                released.push(d);
+            }
             None => open_spots -= 1,
         }
         roster.push(Member::Free(add));
@@ -345,6 +340,8 @@ struct League<'a> {
     /// Opponent's best lineup with each free agent added (same order as `free`); empty
     /// without a matchup.
     opponent_with: Vec<(f64, f64)>,
+    /// The same for each of your players (same order as `mine`), should you cut him.
+    opponent_with_mine: Vec<(f64, f64)>,
 }
 
 impl League<'_> {
@@ -404,7 +401,7 @@ impl ClaimModel for League<'_> {
         let week_players = |w: usize| self.players(roster, w);
         let now = week_players(0);
         let week = match self.opponent {
-            Some((mean, var)) => best_lineup_for_matchup(&now, self.slots, mean, var).1,
+            Some((mean, var)) => best_win_probability(&now, self.slots, mean, var),
             None => max_projection_lineup(&now, self.slots).mean,
         };
         let this_week = max_projection_lineup(&now, self.slots).mean;
@@ -418,15 +415,22 @@ impl ClaimModel for League<'_> {
         }
     }
 
-    fn threat(&self, roster: &[Member], add: usize) -> f64 {
-        let (Some((mean, var)), Some(&(mean_with, var_with))) =
-            (self.opponent, self.opponent_with.get(add))
-        else {
+    fn threat(&self, roster: &[Member], player: Member) -> f64 {
+        let with = match player {
+            Member::Mine(i) => self.opponent_with_mine.get(i),
+            Member::Free(i) => self.opponent_with.get(i),
+        };
+        let (Some((mean, var)), Some(&(mean_with, var_with))) = (self.opponent, with) else {
             return 0.0;
         };
-        let now = self.players(roster, 0);
-        let as_is = best_lineup_for_matchup(&now, self.slots, mean, var).1;
-        let if_theirs = best_lineup_for_matchup(&now, self.slots, mean_with, var_with).1;
+        // He can't be on both teams: judge your lineup without him.
+        let now: Vec<LineupPlayer> = roster
+            .iter()
+            .filter(|m| **m != player)
+            .map(|m| self.get(*m).weekly[0].clone())
+            .collect();
+        let as_is = best_win_probability(&now, self.slots, mean, var);
+        let if_theirs = best_win_probability(&now, self.slots, mean_with, var_with);
         (as_is - if_theirs).max(0.0)
     }
 
@@ -651,19 +655,27 @@ pub async fn handle_waivers(params: WaiversParams) -> Result<()> {
         (lineup.mean, lineup.variance)
     };
     let opponent_lineup = opponent.map(|opp| best(&ctx.roster_players(opp)));
-    let opponent_with: Vec<(f64, f64)> = match opponent {
-        Some(opp) => {
-            let theirs = ctx.roster_players(opp);
-            free.iter()
-                .map(|e| {
-                    let mut with = theirs.clone();
-                    with.push(e.weekly[0].clone());
-                    best(&with)
-                })
-                .collect()
-        }
-        None => Vec::new(),
+    let opponent_with_each = |players: &[Evaluated]| -> Vec<(f64, f64)> {
+        let Some(opp) = opponent else {
+            return Vec::new();
+        };
+        let theirs = ctx.roster_players(opp);
+        players
+            .iter()
+            .map(|e| {
+                let mut with = theirs.clone();
+                // In their hands he is a fresh pickup, not locked into your slot.
+                with.push(LineupPlayer {
+                    current_slot: SLOT_BENCH,
+                    locked: false,
+                    ..e.weekly[0].clone()
+                });
+                best(&with)
+            })
+            .collect()
     };
+    let opponent_with = opponent_with_each(&free);
+    let opponent_with_mine = opponent_with_each(&mine);
 
     let league = League {
         mine,
@@ -671,6 +683,7 @@ pub async fn handle_waivers(params: WaiversParams) -> Result<()> {
         slots: &ctx.slots,
         opponent: opponent_lineup,
         opponent_with,
+        opponent_with_mine,
     };
     let min_gain = if opponent_lineup.is_some() {
         0.001 // a tenth of a percentage point
@@ -760,6 +773,10 @@ fn report_text(r: &WaiverReport) -> String {
     let blocks = |denied: f64, indent: &str| match &r.opponent {
         Some(opp) if denied * 100.0 >= 0.05 => format!(
             "{indent}Also keeps him from {opp}: {:+.1} over their next-best pickup\n",
+            denied * 100.0
+        ),
+        Some(opp) if denied * 100.0 <= -0.05 => format!(
+            "{indent}The drop gives {opp} a better pickup: {:+.1}\n",
             denied * 100.0
         ),
         _ => String::new(),
@@ -860,6 +877,8 @@ mod tests {
         future_weeks: usize,
         /// What each free agent would cost you in the opponent's hands (missing: nothing).
         threat: Vec<f64>,
+        /// The same for each of your players, should you cut him.
+        mine_threat: Vec<f64>,
         /// Positions the lineup needs one of each; a missing one is an unfilled slot.
         required: Vec<u8>,
     }
@@ -917,8 +936,12 @@ mod tests {
                 future: top(&|v| v.1 - v.0),
             }
         }
-        fn threat(&self, _roster: &[Member], add: usize) -> f64 {
-            self.threat.get(add).copied().unwrap_or(0.0)
+        fn threat(&self, _roster: &[Member], player: Member) -> f64 {
+            let threat = match player {
+                Member::Mine(i) => self.mine_threat.get(i),
+                Member::Free(i) => self.threat.get(i),
+            };
+            threat.copied().unwrap_or(0.0)
         }
         fn unfilled_slots(&self, roster: &[Member]) -> Vec<u8> {
             self.required
@@ -956,9 +979,9 @@ mod tests {
     }
 
     #[test]
-    fn prefers_a_like_for_like_drop_when_this_week_is_equal() {
-        // One starter. A starting kicker (pos 9), and a bench WR (pos 3) with more season
-        // value than the kicker keeps once replaced; either drop gives the same week.
+    fn cuts_the_lowest_scorer_when_this_week_is_equal() {
+        // One starter. A starting kicker (pos 9) and a lower-scoring bench WR (pos 3);
+        // either drop gives the same week and season.
         let toy = Toy {
             mine: vec![(8.0, 8.0, 9), (1.0, 2.0, 3)],
             free: vec![(10.0, 10.0, 9)],
@@ -968,7 +991,7 @@ mod tests {
             ..Toy::default()
         };
         let plan = toy.plan(0, 5);
-        assert_eq!(plan[0].drop, Some(Member::Mine(0)));
+        assert_eq!(plan[0].drop, Some(Member::Mine(1)));
     }
 
     #[test]
@@ -1163,15 +1186,61 @@ mod tests {
 
     #[test]
     fn blocking_counts_only_the_gap_to_the_opponents_next_option() {
-        let d = marginal_denials(&[(0, 5.0), (1, 4.0), (2, 1.0)]);
-        assert_eq!((d[&0], d[&1], d[&2]), (1.0, 0.0, 0.0));
+        let pool = |threats: &[f64]| -> Vec<(Member, f64)> {
+            threats
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (Member::Free(i), *t))
+                .collect()
+        };
+        let p = pool(&[5.0, 4.0, 1.0]);
+        let d = |i: usize| net_denial(&p, Member::Free(i), 0.0);
+        assert_eq!((d(0), d(1), d(2)), (1.0, 0.0, 0.0));
         // Equal options: blocking one blocks nothing.
-        let d = marginal_denials(&[(0, 3.0), (1, 3.0)]);
-        assert_eq!((d[&0], d[&1]), (0.0, 0.0));
+        let p = pool(&[3.0, 3.0]);
+        assert_eq!(net_denial(&p, Member::Free(0), 0.0), 0.0);
         // A lone option is worth all of it; a harmless one nothing.
-        let d = marginal_denials(&[(0, 2.0), (1, -1.0)]);
-        assert_eq!((d[&0], d[&1]), (2.0, 0.0));
-        assert!(marginal_denials(&[]).is_empty());
+        let p = pool(&[2.0, -1.0]);
+        assert_eq!(net_denial(&p, Member::Free(0), 0.0), 2.0);
+        assert_eq!(net_denial(&p, Member::Free(1), 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_drop_the_opponent_would_pick_up_counts_against_the_swap() {
+        let pool = vec![(Member::Free(0), 5.0), (Member::Free(1), 4.0)];
+        // Blocking their best pickup while cutting a better one for them is a net loss.
+        assert_eq!(net_denial(&pool, Member::Free(0), 7.0), -2.0);
+        // A cut worth less to them than what is already available changes nothing.
+        assert_eq!(net_denial(&pool, Member::Free(1), 3.0), 0.0);
+    }
+
+    #[test]
+    fn cuts_the_player_the_opponent_cannot_use() {
+        // Two starters. Members 1 and 2 never start for you, but member 1 would for them.
+        let toy = Toy {
+            mine: vec![(10.0, 10.0, 1), (0.0, 0.0, 2), (0.0, 0.0, 3)],
+            free: vec![(13.0, 13.0, 1)],
+            starters: 2,
+            mine_threat: vec![0.0, 6.0, 0.0],
+            ..Toy::default()
+        };
+        let plan = toy.plan(0, 5);
+        assert_eq!(plan[0].drop, Some(Member::Mine(2)));
+    }
+
+    #[test]
+    fn a_blocked_player_is_not_cut_to_block_the_next_one() {
+        // Neither free agent starts for you; both would for your opponent. One spare to cut.
+        let toy = Toy {
+            mine: vec![(10.0, 10.0, 1), (0.0, 0.0, 2)],
+            free: vec![(5.0, 5.0, 3), (4.0, 4.0, 3)],
+            starters: 1,
+            threat: vec![3.0, 2.0],
+            ..Toy::default()
+        };
+        let plan = toy.plan(0, 5);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].add, 0);
     }
 
     #[test]

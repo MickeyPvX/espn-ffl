@@ -288,6 +288,8 @@ cancelling any claim whose drop player is already gone):
    player is worth the gap to their next-best pickup, and one of several equal options is
    worth nothing to block. It shows as an `Also keeps him from …` line, and a claim can be
    worth making for that alone (a block), as long as the drop costs you nothing later.
+   Players you drop go back into their pool: a drop that hands them a better pickup than
+   they had counts against the claim and shows as `The drop gives … a better pickup`.
 2. Its backups are the next-best adds **at the same position, with the same drop**, each
    standing in for the adds above it if those were taken by teams with higher priority.
    Because they drop the same player, ESPN cancels them once one of them goes through.
